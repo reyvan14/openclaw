@@ -431,7 +431,7 @@ export type ToolsConfig = {
       /** Enable web search tool (default: true when API key is present). */
       enabled?: boolean;
       /** Search provider ("brave", "perplexity", "grok", "gemini", or "kimi"). */
-      provider?: "brave" | "perplexity" | "grok" | "gemini" | "kimi";
+      provider?: "brave" | "perplexity" | "grok" | "gemini" | "kimi" | "zhipu";
       /** Brave Search API key (optional; defaults to BRAVE_API_KEY env var). */
       apiKey?: string;
       /** Default search results count (1-10). */
@@ -473,6 +473,13 @@ export type ToolsConfig = {
         baseUrl?: string;
         /** Model to use (defaults to "moonshot-v1-128k"). */
         model?: string;
+      };
+      /** ZhiPu-specific configuration (used when provider="zhipu"). */
+      zhipu?: {
+        /** ZhiPu/GLM API key (defaults to GLM_API_KEY or ZHIPU_API_KEY env var). */
+        apiKey?: string;
+        /** Search engine to use (defaults to "search_std"). Options: "search_std", "search_pro", "search_pro_sogou", "search_pro_quark". */
+        searchEngine?: string;
       };
     };
     fetch?: {

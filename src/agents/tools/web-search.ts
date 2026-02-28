@@ -20,7 +20,7 @@ import {
   writeCache,
 } from "./web-shared.js";
 
-const SEARCH_PROVIDERS = ["brave", "perplexity", "grok", "gemini", "kimi"] as const;
+const SEARCH_PROVIDERS = ["brave", "perplexity", "grok", "gemini", "kimi", "zhipu"] as const;
 const DEFAULT_SEARCH_COUNT = 5;
 const MAX_SEARCH_COUNT = 10;
 
@@ -39,6 +39,9 @@ const KIMI_WEB_SEARCH_TOOL = {
   type: "builtin_function",
   function: { name: "$web_search" },
 } as const;
+
+const ZHIPU_SEARCH_ENDPOINT = "https://open.bigmodel.cn/api/paas/v4/web_search";
+const DEFAULT_ZHIPU_SEARCH_ENGINE = "search_std";
 
 const SEARCH_CACHE = new Map<string, CacheEntry<Record<string, unknown>>>();
 const BRAVE_FRESHNESS_SHORTCUTS = new Set(["pd", "pw", "pm", "py"]);
@@ -173,6 +176,32 @@ type KimiSearchResponse = {
     title?: string;
     url?: string;
     content?: string;
+  }>;
+};
+
+type ZhipuConfig = {
+  apiKey?: string;
+  searchEngine?: string;
+};
+
+type ZhipuSearchResult = {
+  title?: string;
+  content?: string;
+  link?: string;
+  media?: string;
+  icon?: string;
+  refer?: string;
+  publish_date?: string;
+};
+
+type ZhipuSearchResponse = {
+  id?: string;
+  created?: number;
+  search_result?: ZhipuSearchResult[];
+  search_intent?: Array<{
+    query?: string;
+    intent?: string;
+    keywords?: string;
   }>;
 };
 
@@ -321,6 +350,14 @@ function missingSearchKeyPayload(provider: (typeof SEARCH_PROVIDERS)[number]) {
       docs: "https://docs.openclaw.ai/tools/web",
     };
   }
+  if (provider === "zhipu") {
+    return {
+      error: "missing_zhipu_api_key",
+      message:
+        "web_search (zhipu) needs a ZhiPu API key. Set GLM_API_KEY or ZHIPU_API_KEY in the Gateway environment, or configure tools.web.search.zhipu.apiKey.",
+      docs: "https://docs.openclaw.ai/tools/web",
+    };
+  }
   return {
     error: "missing_brave_api_key",
     message: `web_search needs a Brave Search API key. Run \`${formatCliCommand("openclaw configure --section web")}\` to store it, or set BRAVE_API_KEY in the Gateway environment.`,
@@ -344,6 +381,9 @@ function resolveSearchProvider(search?: WebSearchConfig): (typeof SEARCH_PROVIDE
   }
   if (raw === "kimi") {
     return "kimi";
+  }
+  if (raw === "zhipu") {
+    return "zhipu";
   }
   if (raw === "brave") {
     return "brave";
@@ -373,6 +413,14 @@ function resolveSearchProvider(search?: WebSearchConfig): (typeof SEARCH_PROVIDE
         'web_search: no provider configured, auto-detected "kimi" from available API keys',
       );
       return "kimi";
+    }
+    // 3.5. ZhiPu
+    const zhipuConfig = resolveZhipuConfig(search);
+    if (resolveZhipuApiKey(zhipuConfig)) {
+      logVerbose(
+        'web_search: no provider configured, auto-detected "zhipu" from available API keys',
+      );
+      return "zhipu";
     }
     // 4. Perplexity
     const perplexityConfig = resolvePerplexityConfig(search);
@@ -568,6 +616,38 @@ function resolveKimiBaseUrl(kimi?: KimiConfig): string {
   const fromConfig =
     kimi && "baseUrl" in kimi && typeof kimi.baseUrl === "string" ? kimi.baseUrl.trim() : "";
   return fromConfig || DEFAULT_KIMI_BASE_URL;
+}
+
+function resolveZhipuConfig(search?: WebSearchConfig): ZhipuConfig {
+  if (!search || typeof search !== "object") {
+    return {};
+  }
+  const zhipu = "zhipu" in search ? search.zhipu : undefined;
+  if (!zhipu || typeof zhipu !== "object") {
+    return {};
+  }
+  return zhipu as ZhipuConfig;
+}
+
+function resolveZhipuApiKey(zhipu?: ZhipuConfig): string | undefined {
+  const fromConfig = normalizeApiKey(zhipu?.apiKey);
+  if (fromConfig) {
+    return fromConfig;
+  }
+  const fromEnvGlm = normalizeApiKey(process.env.GLM_API_KEY);
+  if (fromEnvGlm) {
+    return fromEnvGlm;
+  }
+  const fromEnvZhipu = normalizeApiKey(process.env.ZHIPU_API_KEY);
+  return fromEnvZhipu || undefined;
+}
+
+function resolveZhipuSearchEngine(zhipu?: ZhipuConfig): string {
+  const fromConfig =
+    zhipu && "searchEngine" in zhipu && typeof zhipu.searchEngine === "string"
+      ? zhipu.searchEngine.trim()
+      : "";
+  return fromConfig || DEFAULT_ZHIPU_SEARCH_ENGINE;
 }
 
 function resolveGeminiConfig(search?: WebSearchConfig): GeminiConfig {
@@ -1022,6 +1102,67 @@ async function runKimiSearch(params: {
   };
 }
 
+async function runZhipuSearch(params: {
+  query: string;
+  apiKey: string;
+  searchEngine: string;
+  count: number;
+  timeoutSeconds: number;
+  freshness?: string;
+}): Promise<{
+  results: Array<{
+    title: string;
+    url: string;
+    description: string;
+    published?: string;
+    siteName?: string;
+  }>;
+}> {
+  const freshnessMap: Record<string, string> = {
+    pd: "oneDay",
+    pw: "oneWeek",
+    pm: "oneMonth",
+    py: "oneYear",
+  };
+
+  const body: Record<string, unknown> = {
+    search_query: params.query,
+    search_engine: params.searchEngine,
+    search_intent: false,
+    count: Math.min(params.count, 50),
+  };
+
+  const recencyFilter = params.freshness ? freshnessMap[params.freshness] : undefined;
+  if (recencyFilter) {
+    body.search_recency_filter = recencyFilter;
+  }
+
+  const res = await fetch(ZHIPU_SEARCH_ENDPOINT, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${params.apiKey}`,
+    },
+    body: JSON.stringify(body),
+    signal: withTimeout(undefined, params.timeoutSeconds * 1000),
+  });
+
+  if (!res.ok) {
+    return throwWebSearchApiError(res, "ZhiPu");
+  }
+
+  const data = (await res.json()) as ZhipuSearchResponse;
+  const results = (data.search_result ?? []).map((entry) => ({
+    title: entry.title ? wrapWebContent(entry.title, "web_search") : "",
+    url: entry.link ?? "",
+    description: entry.content ? wrapWebContent(entry.content, "web_search") : "",
+    published: entry.publish_date || undefined,
+    siteName: entry.media || resolveSiteName(entry.link) || undefined,
+  }));
+
+  return { results };
+}
+
 async function runWebSearch(params: {
   query: string;
   count: number;
@@ -1040,6 +1181,7 @@ async function runWebSearch(params: {
   geminiModel?: string;
   kimiBaseUrl?: string;
   kimiModel?: string;
+  zhipuSearchEngine?: string;
 }): Promise<Record<string, unknown>> {
   const cacheKey = normalizeCacheKey(
     params.provider === "brave"
@@ -1050,7 +1192,9 @@ async function runWebSearch(params: {
           ? `${params.provider}:${params.query}:${params.kimiBaseUrl ?? DEFAULT_KIMI_BASE_URL}:${params.kimiModel ?? DEFAULT_KIMI_MODEL}`
           : params.provider === "gemini"
             ? `${params.provider}:${params.query}:${params.geminiModel ?? DEFAULT_GEMINI_MODEL}`
-            : `${params.provider}:${params.query}:${params.grokModel ?? DEFAULT_GROK_MODEL}:${String(params.grokInlineCitations ?? false)}`,
+            : params.provider === "zhipu"
+              ? `${params.provider}:${params.query}:${params.count}:${params.zhipuSearchEngine ?? DEFAULT_ZHIPU_SEARCH_ENGINE}:${params.freshness || "default"}`
+              : `${params.provider}:${params.query}:${params.grokModel ?? DEFAULT_GROK_MODEL}:${String(params.grokInlineCitations ?? false)}`,
   );
   const cached = readCache(SEARCH_CACHE, cacheKey);
   if (cached) {
@@ -1168,6 +1312,33 @@ async function runWebSearch(params: {
     return payload;
   }
 
+  if (params.provider === "zhipu") {
+    const zhipuResult = await runZhipuSearch({
+      query: params.query,
+      apiKey: params.apiKey,
+      searchEngine: params.zhipuSearchEngine ?? DEFAULT_ZHIPU_SEARCH_ENGINE,
+      count: params.count,
+      timeoutSeconds: params.timeoutSeconds,
+      freshness: params.freshness,
+    });
+
+    const payload = {
+      query: params.query,
+      provider: params.provider,
+      count: zhipuResult.results.length,
+      tookMs: Date.now() - start,
+      externalContent: {
+        untrusted: true,
+        source: "web_search",
+        provider: params.provider,
+        wrapped: true,
+      },
+      results: zhipuResult.results,
+    };
+    writeCache(SEARCH_CACHE, cacheKey, payload, params.cacheTtlMs);
+    return payload;
+  }
+
   if (params.provider !== "brave") {
     throw new Error("Unsupported web search provider.");
   }
@@ -1250,6 +1421,7 @@ export function createWebSearchTool(options?: {
   const grokConfig = resolveGrokConfig(search);
   const geminiConfig = resolveGeminiConfig(search);
   const kimiConfig = resolveKimiConfig(search);
+  const zhipuConfig = resolveZhipuConfig(search);
 
   const description =
     provider === "perplexity"
@@ -1260,7 +1432,9 @@ export function createWebSearchTool(options?: {
           ? "Search the web using Kimi by Moonshot. Returns AI-synthesized answers with citations from native $web_search."
           : provider === "gemini"
             ? "Search the web using Gemini with Google Search grounding. Returns AI-synthesized answers with citations from Google Search."
-            : "Search the web using Brave Search API. Supports region-specific and localized search via country and language parameters. Returns titles, URLs, and snippets for fast research.";
+            : provider === "zhipu"
+              ? "Search the web using ZhiPu Web Search API. Returns structured search results including titles, URLs, and content summaries optimized for LLM consumption."
+              : "Search the web using Brave Search API. Supports region-specific and localized search via country and language parameters. Returns titles, URLs, and snippets for fast research.";
 
   return {
     label: "Web Search",
@@ -1279,7 +1453,9 @@ export function createWebSearchTool(options?: {
               ? resolveKimiApiKey(kimiConfig)
               : provider === "gemini"
                 ? resolveGeminiApiKey(geminiConfig)
-                : resolveSearchApiKey(search);
+                : provider === "zhipu"
+                  ? resolveZhipuApiKey(zhipuConfig)
+                  : resolveSearchApiKey(search);
 
       if (!apiKey) {
         return jsonResult(missingSearchKeyPayload(provider));
@@ -1292,7 +1468,12 @@ export function createWebSearchTool(options?: {
       const search_lang = readStringParam(params, "search_lang");
       const ui_lang = readStringParam(params, "ui_lang");
       const rawFreshness = readStringParam(params, "freshness");
-      if (rawFreshness && provider !== "brave" && provider !== "perplexity") {
+      if (
+        rawFreshness &&
+        provider !== "brave" &&
+        provider !== "perplexity" &&
+        provider !== "zhipu"
+      ) {
         return jsonResult({
           error: "unsupported_freshness",
           message: "freshness is only supported by the Brave and Perplexity web_search providers.",
@@ -1330,6 +1511,7 @@ export function createWebSearchTool(options?: {
         geminiModel: resolveGeminiModel(geminiConfig),
         kimiBaseUrl: resolveKimiBaseUrl(kimiConfig),
         kimiModel: resolveKimiModel(kimiConfig),
+        zhipuSearchEngine: resolveZhipuSearchEngine(zhipuConfig),
       });
       return jsonResult(result);
     },
@@ -1353,4 +1535,6 @@ export const __testing = {
   resolveKimiBaseUrl,
   extractKimiCitations,
   resolveRedirectUrl,
+  resolveZhipuApiKey,
+  resolveZhipuSearchEngine,
 } as const;
